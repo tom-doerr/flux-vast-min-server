@@ -731,6 +731,7 @@ class AceRuntime:
         # the wan box's VideoMAE embedder. Loaded lazily, separate from ACE-Step.
         self._embedder: Any = None
         self._embed_lock = threading.Lock()
+        self.last_used_at = 0.0  # time.time() of the last job or embed that asked for a model
         self._embed_model_id = os.environ.get("ACE_EMBED_MODEL", "laion/clap-htsat-unfused")
         self._start_output_pruner()
 
@@ -821,7 +822,23 @@ class AceRuntime:
                        "model": self._model_id, "model_revision": revision,
                        "render_start_frame": render_start_frame}
 
+    def unload(self) -> bool:
+        """Free the GPU: drop the ACE-Step pipeline and the CLAP embedder; the next job or embed loads them again
+        (AppState._idle_unloader). Returns whether anything was loaded."""
+        with self._lock, self._embed_lock:
+            loaded = self._pipe is not None or self._embedder is not None
+            self._pipe = None
+            self._embedder = None
+        if loaded:
+            import gc
+            import torch
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return loaded
+
     def _load(self) -> Any:
+        self.last_used_at = time.time()
         with self._lock:
             if self._pipe is not None:
                 return self._pipe
@@ -983,6 +1000,7 @@ class AceRuntime:
               f"{time.time() - t0:.1f}s", flush=True)
 
     def _load_embedder(self) -> Any:
+        self.last_used_at = time.time()
         if self._embedder is not None:
             return self._embedder
         import torch
@@ -1253,6 +1271,13 @@ class AppState:
         self._gpu_idle_streak = 0
         if os.environ.get("ACE_WATCHDOG", "1") not in ("", "0", "false"):
             threading.Thread(target=self._watchdog, name="ace-watchdog", daemon=True).start()
+        # Idle unload (idea-rank user, Dec 6 2026: "why is the music renderer not auto unloading? please make it so
+        # all our renderers are auto unloading"): with nothing queued or running and no model use for this long, the
+        # models leave the GPU (11 GB on spark-3) and the next job loads them again. 0 = never.
+        self.idle_unload_s = float(os.environ.get("ACE_IDLE_UNLOAD_S", "600") or 0)
+        self.idle_unloaded = False
+        if self.idle_unload_s > 0:
+            threading.Thread(target=self._idle_unloader, name="ace-idle-unload", daemon=True).start()
 
     def start_preload(self) -> None:
         self.preloading = True
@@ -1369,6 +1394,31 @@ class AppState:
         last = max(finishes) if finishes else self._started_at
         return pending, oldest, now - last
 
+    def idle_unload_due(self, now: float) -> bool:
+        """Nothing pending, no preload, and neither a finished job nor a model use within idle_unload_s."""
+        if self.idle_unload_s <= 0 or self.preloading:
+            return False
+        pending, _oldest, since_progress = self._progress_snapshot()
+        since_use = now - float(getattr(self.runtime, "last_used_at", 0.0) or 0.0)
+        return pending == 0 and min(since_progress, since_use) >= self.idle_unload_s
+
+    def unload_if_idle(self) -> bool:
+        if not self.idle_unload_due(time.time()):
+            return False
+        if not self.runtime.unload():
+            return False
+        self.idle_unloaded = True
+        print(f"[ace] idle for {self.idle_unload_s:.0f}s: models unloaded; the next job loads them again", flush=True)
+        return True
+
+    def _idle_unloader(self) -> None:
+        while True:
+            time.sleep(min(30.0, self.idle_unload_s / 4))
+            try:
+                self.unload_if_idle()
+            except Exception as exc:  # noqa: BLE001 -- logged; the next check tries again
+                print(f"[ace] idle unload failed: {exc}\n{traceback.format_exc()}", flush=True)
+
     def _watchdog(self) -> None:
         """Hard-restart the process when generation WEDGES: work is pending but
         not progressing AND the GPU is idle -- the ace-worker thread hung
@@ -1439,6 +1489,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             rt = self.state.runtime
             return self._json({"ok": True, "loaded": rt._pipe is not None,
+                               # Unloaded for idleness: ready, the next job loads the model (routing must send it).
+                               "unloaded_idle": self.state.idle_unloaded and rt._pipe is None,
+                               "idle_unload_s": self.state.idle_unload_s,
                                "preloading": self.state.preloading,
                                "preload_error": self.state.preload_error,
                                "model": rt._model_id, "embed_model": rt._embed_model_id,
