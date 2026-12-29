@@ -20,6 +20,7 @@ import base64
 import io
 import json
 import math
+import mmap
 import os
 import queue
 import re
@@ -55,6 +56,12 @@ SOFT_CLIP_KNEE = 0.95
 CONTINUATION_PROTOCOL = "ace-latent-pin-v1"
 LATENTS_FORMAT = "ace-latents-v1"
 CAPABILITIES = (f"continuation:{CONTINUATION_PROTOCOL}", f"latents:{LATENTS_FORMAT}")
+HUGE_PAGE = 2 << 20
+# Hand-set, as in the image renderer that shares these machines: what a compaction leaves to everyone else, how long
+# one may take, and how many are tried before the load fails with the driver's own error.
+COMPACT_RESERVE_BYTES = 8 << 30
+COMPACT_MAX_S = 300.0
+COMPACT_TRIES = 3
 MIN_CONTINUATION_FRAMES = 25  # 1 s of context and of new audio
 # The decoder reaches ~9 frames around each latent: the join crossfade must end
 # this many frames before the first new latent, so it blends only audio that
@@ -712,6 +719,57 @@ def _snapshot_revision(model_id: str) -> str:
     return path.name[:16]
 
 
+def _mem_available_bytes(path: str = "/proc/meminfo") -> int:
+    with open(path, encoding="ascii") as handle:
+        for line in handle:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError(f"MemAvailable missing from {path}")
+
+
+def compact_memory(want_bytes: int) -> int:
+    """Touch a huge-page mapping of up to ``want_bytes`` and free it, so the
+    kernel gathers contiguous blocks; returns the bytes touched."""
+    size = min(want_bytes, _mem_available_bytes() - COMPACT_RESERVE_BYTES) // HUGE_PAGE * HUGE_PAGE
+    if size <= 0:
+        return 0
+    started, touched = time.monotonic(), 0
+    area = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    try:
+        area.madvise(mmap.MADV_HUGEPAGE)
+        while touched < size and time.monotonic() - started < COMPACT_MAX_S:
+            area[touched] = 1
+            touched += HUGE_PAGE
+    finally:
+        area.close()
+    return touched
+
+
+def ensure_cuda_context(torch: Any) -> None:
+    """Create this process's CUDA context, compacting memory when the driver
+    finds no contiguous block for it.
+
+    Where CPU and GPU share memory (GB10), a fragmented host refuses a new
+    context with "out of memory" while tens of GB are free, and every later load
+    fails the same way. The context outlives an idle unload, so this matters
+    once per process. ``ACE_COMPACT_ON_OOM_GIB`` sets how much to touch; unset
+    or 0 = never (a machine whose GPU has its own memory gains nothing)."""
+    want = int(float(os.environ.get("ACE_COMPACT_ON_OOM_GIB", "0") or 0) * (1 << 30))
+    for attempt in range(COMPACT_TRIES + 1):
+        try:
+            torch.zeros(1, device="cuda")
+            return
+        except RuntimeError as exc:
+            if want <= 0 or attempt == COMPACT_TRIES or "out of memory" not in str(exc):
+                raise
+            started = time.monotonic()
+            touched = compact_memory(want)
+            print(f"no CUDA context (out of memory): compacted {touched / (1 << 30):.1f} GiB in "
+                  f"{time.monotonic() - started:.0f} s, try {attempt + 1} of {COMPACT_TRIES}", flush=True)
+            if not touched:
+                raise
+
+
 class AceRuntime:
     def __init__(self, *, output_dir: Path, checkpoint_dir: str, dtype: str = "bfloat16",
                  cpu_offload: bool = False, torch_compile: bool = False,
@@ -845,6 +903,7 @@ class AceRuntime:
             if self.engine == "v15":
                 import torch
                 from diffusers import AceStepPipeline
+                ensure_cuda_context(torch)
                 dtype = torch.bfloat16 if self.dtype == "bfloat16" else torch.float16
                 self._pipe = AceStepPipeline.from_pretrained(self._model_id, dtype=dtype).to("cuda")
                 print(f"loaded ACE-Step 1.5 ({self._model_id}, {self.dtype})", flush=True)
